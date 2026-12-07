@@ -1,0 +1,475 @@
+name: LoongArch ABI1.0 (lns8)
+
+# Build ABI1.0 / lns8 (old-world) libSkiaSharp.so and libHarfBuzzSharp.so,
+# repack them into the official NuGet packages, optionally push to the
+# Loongnix ABI1.0 feed and create a release in this repository.
+#
+# First run: push this workflow (publish/create_release default to false) and
+# inspect the build time + ELF gate artifact. Then run it manually with
+# publish=true and create_release=true.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SkiaSharp version (e.g. 3.119.4)'
+        required: true
+        default: '3.119.4'
+        type: string
+      source_commit:
+        description: 'mono/SkiaSharp commit (empty = read it from the official nupkg nuspec)'
+        required: false
+        default: 'f568ac94dd768ef9a2f593537cfde2dd0d348ef5'
+        type: string
+      publish:
+        description: 'Push packages to the ABI1.0 feed'
+        required: true
+        default: false
+        type: boolean
+      create_release:
+        description: 'Create the GitHub release'
+        required: true
+        default: false
+        type: boolean
+
+  push:
+    branches:
+      - loongarch-ci
+    paths:
+      - '.github/workflows/loongarch-abi1.yml'
+      - 'scripts/abi1/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: loongarch-abi1-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '3.119.4' }}
+  SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || 'f568ac94dd768ef9a2f593537cfde2dd0d348ef5' }}
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || 'false' }}
+  CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release || 'false' }}
+  # Published by chenguohui/dotnet-buildtools-prereqs-docker (ghcr-publish.yml).
+  # Slim lns8 toolchain + autotools + fontconfig sysroot + llvm-strip.
+  # The .NET SDK is intentionally not baked in; the build step installs the
+  # version required by the target source's global.json.
+  BUILD_IMAGE: ghcr.io/chenguohui/dotnet-buildtools-prereqs-docker:azurelinux-3.0-llvm-22.1.8-cross-loongarch64-lns8-skiasharp
+
+jobs:
+  resolve:
+    name: Resolve version and source
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      source_commit: ${{ steps.resolve.outputs.source_commit }}
+      harfbuzz_version: ${{ steps.resolve.outputs.harfbuzz_version }}
+      dotnet_sdk_version: ${{ steps.resolve.outputs.dotnet_sdk_version }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      create_release: ${{ steps.resolve.outputs.create_release }}
+    steps:
+      - name: Resolve version, source commit and dependency versions
+        id: resolve
+        run: |
+          set -euo pipefail
+          version="$VERSION"
+          source_commit="$SOURCE_COMMIT"
+
+          if [ -z "$source_commit" ]; then
+            curl -fL --retry 3 -o /tmp/skia-native.nupkg \
+              "https://api.nuget.org/v3-flatcontainer/skiasharp.nativeassets.linux/${version}/skiasharp.nativeassets.linux.${version}.nupkg"
+            source_commit=$(unzip -p /tmp/skia-native.nupkg SkiaSharp.NativeAssets.Linux.nuspec \
+              | sed -n 's/.*commit="\([0-9a-f]\{40\}\)".*/\1/p' | head -1)
+            [ -n "$source_commit" ] || { echo "::error::could not read repository commit from the nupkg"; exit 1; }
+          fi
+
+          git init -q target
+          git -C target remote add origin https://github.com/mono/SkiaSharp.git
+          if ! git -C target fetch --no-tags --depth=1 origin "$source_commit"; then
+            git -C target fetch --no-tags --depth=1 origin "release/${version}"
+            [ "$(git -C target rev-parse FETCH_HEAD)" = "$source_commit" ] \
+              || { echo "::error::release/${version} does not point at ${source_commit}"; exit 1; }
+          fi
+          git -C target checkout -q --detach FETCH_HEAD
+
+          hb_version=$(awk '$1=="HarfBuzzSharp.NativeAssets.Linux" && $2=="nuget" { print $3 }' target/scripts/VERSIONS.txt)
+          [ -n "$hb_version" ] || { echo "::error::HarfBuzzSharp.NativeAssets.Linux version not found"; exit 1; }
+          sdk_version=$(python3 -I -c 'import json; print(json.load(open("target/global.json"))["sdk"]["version"])')
+
+          {
+            echo "version=${version}"
+            echo "source_commit=${source_commit}"
+            echo "harfbuzz_version=${hb_version}"
+            echo "dotnet_sdk_version=${sdk_version}"
+            echo "publish=${PUBLISH}"
+            echo "create_release=${CREATE_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: lns8
+            target: Default
+            verify_args: --verifyIncluded=fontconfig
+            gn_args: ''
+            artifact: lns8
+          - variant: lns8nodeps
+            target: libSkiaSharp
+            verify_args: --verifyExcluded=fontconfig
+            gn_args: '--gnArgs=skia_use_fontconfig=false'
+            artifact: lns8nodeps
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          fetch-depth: 1
+
+      - name: Prepare scripts
+        run: chmod +x ci/scripts/abi1/verify-abi1-elf.sh
+
+      - name: Free disk space
+        run: pwsh -NoLogo -NoProfile -File ci/scripts/infra/native/shared/free-disk-space.ps1
+
+      - name: Checkout target source
+        uses: actions/checkout@v4
+        with:
+          repository: mono/SkiaSharp
+          ref: ${{ needs.resolve.outputs.source_commit }}
+          path: src
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install lns8 build script
+        run: |
+          mkdir -p src/native/linux-lns8
+          cp ci/scripts/abi1/native/linux-lns8/build.cake src/native/linux-lns8/build.cake
+
+      - name: Disable musttail for LoongArch old-world
+        # The Loongson LLVM fork cannot lower [[clang::musttail]] on
+        # portable::set_base_pointer in src/core/SkOpts.cpp. GCC 8.3 builds
+        # (the existing ABI1.0 packages) have SK_HAS_MUSTTAIL=0 anyway.
+        run: |
+          set -euo pipefail
+          header=src/externals/skia/src/core/SkRasterPipeline.h
+          grep -q '#define SK_HAS_MUSTTAIL 1' "$header"
+          sed -i 's/#define SK_HAS_MUSTTAIL 1/#define SK_HAS_MUSTTAIL 0/' "$header"
+          grep -n 'SK_HAS_MUSTTAIL' "$header"
+
+      - name: Pull build image
+        id: docker
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          ok=0
+          for attempt in 1 2 3; do
+            if docker pull "$BUILD_IMAGE"; then
+              ok=1
+              break
+            fi
+            echo "::warning::build image pull attempt ${attempt} failed; retrying in 30s"
+            sleep 30
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::build image pull failed after 3 attempts"
+            exit 1
+          fi
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Build native libraries
+        id: build
+        env:
+          TARGET: ${{ matrix.target }}
+          VARIANT: ${{ matrix.variant }}
+          VERIFY_ARGS: ${{ matrix.verify_args }}
+          GN_ARGS: ${{ matrix.gn_args }}
+          DOTNET_SDK_VERSION: ${{ needs.resolve.outputs.dotnet_sdk_version }}
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          docker run --rm \
+            -v "$PWD/src:/work" -w /work \
+            -e TARGET -e VARIANT -e VERIFY_ARGS -e GN_ARGS -e DOTNET_SDK_VERSION \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+            -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+            "$BUILD_IMAGE" \
+            bash -euo pipefail -lc '
+              export DOTNET_ROOT=/usr/local/dotnet
+              export PATH="$DOTNET_ROOT:$PATH"
+              if ! command -v dotnet >/dev/null 2>&1; then
+                curl -fsSL --retry 3 https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+                bash /tmp/dotnet-install.sh --version "$DOTNET_SDK_VERSION" --install-dir "$DOTNET_ROOT"
+                rm -f /tmp/dotnet-install.sh
+              fi
+              dotnet --version
+              dotnet tool restore
+              dotnet cake native/linux-lns8/build.cake --target="$TARGET" --configuration=Release --buildarch=loongarch64 --variant="$VARIANT" --verifyGlibcMax=2.28 $VERIFY_ARGS $GN_ARGS
+            '
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Static ABI1.0 ELF gate
+        id: gate
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          start=$(date +%s)
+          if [ "${{ matrix.variant }}" = "lns8" ]; then
+            for so in src/output/native/lns8/loongarch64/*.so; do
+              case "$(basename "$so")" in
+                libSkiaSharp.so)    mode=fontconfig ;;
+                libHarfBuzzSharp.so) mode=harfbuzz ;;
+                *)                  mode=any ;;
+              esac
+              ci/scripts/abi1/verify-abi1-elf.sh "$so" "$mode" | tee -a artifacts/gate.txt
+              cp "$so" artifacts/
+            done
+          else
+            so=src/output/native/lns8nodeps/loongarch64/libSkiaSharp.so
+            ci/scripts/abi1/verify-abi1-elf.sh "$so" nofontconfig | tee -a artifacts/gate.txt
+            cp "$so" artifacts/
+          fi
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Write build report
+        run: |
+          {
+            echo "### Build: ${{ matrix.variant }}"
+            echo
+            echo "- target: ${{ matrix.target }}"
+            echo "- source commit: \`${{ needs.resolve.outputs.source_commit }}\`"
+            echo "- skia submodule: \`$(git -C src rev-parse HEAD:externals/skia)\`"
+            echo "- build image pull: ${{ steps.docker.outputs.seconds }}s"
+            echo "- cake build: ${{ steps.build.outputs.seconds }}s"
+            echo "- ELF gate: ${{ steps.gate.outputs.seconds }}s"
+            echo
+            cat artifacts/gate.txt
+          } > artifacts/report.md
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi1-${{ matrix.artifact }}
+          path: artifacts/
+
+  package:
+    name: Repack packages
+    needs: [resolve, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          fetch-depth: 1
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: abi1-*
+          path: artifacts
+
+      - name: Download official packages
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p packages output/abi1
+          curl -fL --retry 3 -o "packages/SkiaSharp.NativeAssets.Linux.${VERSION}.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/skiasharp.nativeassets.linux/${VERSION}/skiasharp.nativeassets.linux.${VERSION}.nupkg"
+          curl -fL --retry 3 -o "packages/SkiaSharp.NativeAssets.Linux.NoDependencies.${VERSION}.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/skiasharp.nativeassets.linux.nodependencies/${VERSION}/skiasharp.nativeassets.linux.nodependencies.${VERSION}.nupkg"
+          curl -fL --retry 3 -o "packages/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
+            "https://api.nuget.org/v3-flatcontainer/harfbuzzsharp.nativeassets.linux/${HB_VERSION}/harfbuzzsharp.nativeassets.linux.${HB_VERSION}.nupkg"
+
+      - name: Repack packages
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+        run: |
+          set -euo pipefail
+          pwsh -NoLogo -NoProfile -File ci/scripts/abi1/repack-abi1.ps1 \
+            -PackagePath "packages/SkiaSharp.NativeAssets.Linux.${VERSION}.nupkg" \
+            -AssetPath "artifacts/abi1-lns8/libSkiaSharp.so" \
+            -OutputPath "output/abi1/SkiaSharp.NativeAssets.Linux.${VERSION}.nupkg" \
+            -AssetEntry "runtimes/linux-loongarch64/native/libSkiaSharp.so" \
+            -RemoveSignature
+          pwsh -NoLogo -NoProfile -File ci/scripts/abi1/repack-abi1.ps1 \
+            -PackagePath "packages/SkiaSharp.NativeAssets.Linux.NoDependencies.${VERSION}.nupkg" \
+            -AssetPath "artifacts/abi1-lns8nodeps/libSkiaSharp.so" \
+            -OutputPath "output/abi1/SkiaSharp.NativeAssets.Linux.NoDependencies.${VERSION}.nupkg" \
+            -AssetEntry "runtimes/linux-loongarch64/native/libSkiaSharp.so" \
+            -RemoveSignature
+          pwsh -NoLogo -NoProfile -File ci/scripts/abi1/repack-abi1.ps1 \
+            -PackagePath "packages/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
+            -AssetPath "artifacts/abi1-lns8/libHarfBuzzSharp.so" \
+            -OutputPath "output/abi1/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
+            -AssetEntry "runtimes/linux-loongarch64/native/libHarfBuzzSharp.so" \
+            -RemoveSignature
+
+      - name: Verify repacked assets
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+        run: |
+          set -euo pipefail
+          check_asset() {
+            local pkg="$1" entry="$2" expected="$3"
+            local actual
+            actual=$(unzip -p "$pkg" "$entry" | sha256sum | awk '{print $1}')
+            [ "$actual" = "$expected" ] || { echo "::error::$pkg: $entry hash mismatch"; exit 1; }
+          }
+          check_asset "output/abi1/SkiaSharp.NativeAssets.Linux.${VERSION}.nupkg" \
+            "runtimes/linux-loongarch64/native/libSkiaSharp.so" \
+            "$(sha256sum artifacts/abi1-lns8/libSkiaSharp.so | awk '{print $1}')"
+          check_asset "output/abi1/SkiaSharp.NativeAssets.Linux.NoDependencies.${VERSION}.nupkg" \
+            "runtimes/linux-loongarch64/native/libSkiaSharp.so" \
+            "$(sha256sum artifacts/abi1-lns8nodeps/libSkiaSharp.so | awk '{print $1}')"
+          check_asset "output/abi1/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
+            "runtimes/linux-loongarch64/native/libHarfBuzzSharp.so" \
+            "$(sha256sum artifacts/abi1-lns8/libHarfBuzzSharp.so | awk '{print $1}')"
+
+      - name: Push to ABI1.0 feed
+        if: needs.resolve.outputs.publish == 'true'
+        env:
+          NUGET_API_KEY: ${{ secrets.LOONGSON_API_KEY_NUGET }}
+        run: |
+          set -euo pipefail
+          dotnet nuget push "$PWD/output/abi1/"*.nupkg \
+            --source http://nuget.loongnix.cn/api/v2/package \
+            --api-key "$NUGET_API_KEY" \
+            --skip-duplicate \
+            --allow-insecure-connections
+
+      - name: Write package report
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### Packages"
+            echo
+            echo "| Package | SHA256 | Size |"
+            echo "|---|---|---|"
+            for pkg in output/abi1/*.nupkg; do
+              echo "| \`$(basename "$pkg")\` | \`$(sha256sum "$pkg" | awk '{print $1}')\` | $(stat -c '%s' "$pkg") |"
+            done
+            echo
+            echo "- feed: http://nuget.loongnix.cn/v3/index.json"
+            echo "- pushed: ${{ needs.resolve.outputs.publish }}"
+          } > package-report.md
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: abi1-packages
+          path: |
+            output/abi1/*.nupkg
+            package-report.md
+
+  release:
+    name: Create release
+    needs: [resolve, package]
+    if: needs.resolve.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: abi1-*
+          path: release-assets
+
+      - name: Create tag
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+            existing=$(git rev-parse "refs/tags/${tag}^{commit}")
+            [ "$existing" = "$SOURCE_COMMIT" ] \
+              || { echo "::error::${tag} points to ${existing}, expected ${SOURCE_COMMIT}"; exit 1; }
+          else
+            if ! git fetch --no-tags --depth=1 https://github.com/mono/SkiaSharp.git "$SOURCE_COMMIT"; then
+              git fetch --no-tags --depth=1 https://github.com/mono/SkiaSharp.git "release/${VERSION}"
+              [ "$(git rev-parse FETCH_HEAD)" = "$SOURCE_COMMIT" ] \
+                || { echo "::error::release/${VERSION} does not point at ${SOURCE_COMMIT}"; exit 1; }
+            fi
+            git tag "$tag" "$SOURCE_COMMIT"
+            git push origin "refs/tags/${tag}"
+          fi
+
+      - name: Write release notes
+        env:
+          VERSION: ${{ needs.resolve.outputs.version }}
+          SOURCE_COMMIT: ${{ needs.resolve.outputs.source_commit }}
+        run: |
+          set -euo pipefail
+          {
+            echo "# SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)"
+            echo
+            echo "- ABI: ABI1.0 / old-world / glibc 2.28 / \`ld.so.1\`"
+            echo "- Source: \`mono/SkiaSharp@${SOURCE_COMMIT}\`"
+            echo "- Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "- Feed: http://nuget.loongnix.cn/v3/index.json"
+            echo
+            echo "## Build and ELF checks"
+            echo
+            cat release-assets/abi1-lns8/report.md release-assets/abi1-lns8nodeps/report.md 2>/dev/null || true
+            echo
+            echo "## Packages"
+            echo
+            # upload-artifact preserves the output/abi1/ subdirectory.
+            find release-assets/abi1-packages -type f -name package-report.md -exec cat {} + 2>/dev/null || true
+          } > release-notes.md
+
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v${VERSION}"
+          # upload-artifact keeps the output/abi1/ subdirectory under the artifact.
+          mapfile -t assets < <(find release-assets/abi1-packages -type f -name '*.nupkg' | sort)
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no nupkg files found under release-assets/abi1-packages"; exit 1; }
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" \
+              --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
+              --notes-file release-notes.md
+            gh release upload "$tag" "${assets[@]}" --clobber
+          else
+            gh release create "$tag" \
+              --verify-tag \
+              --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
+              --notes-file release-notes.md \
+              "${assets[@]}"
+          fi
