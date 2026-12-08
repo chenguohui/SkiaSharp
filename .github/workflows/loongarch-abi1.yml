@@ -2,24 +2,40 @@ name: LoongArch ABI1.0 (lns8)
 
 # Build ABI1.0 / lns8 (old-world) libSkiaSharp.so and libHarfBuzzSharp.so,
 # repack them into the official NuGet packages, optionally push to the
-# Loongnix ABI1.0 feed and create a release in this repository.
+# Loongnix ABI1.0 feed and create a GitHub release in this repository.
 #
-# First run: push this workflow (publish/create_release default to false) and
-# inspect the build time + ELF gate artifact. Then run it manually with
-# publish=true and create_release=true.
+# The workflow accepts a version list. Native builds are deduplicated by Skia
+# milestone (the C API increment is 0 within a milestone, so one build covers
+# every patch release of that milestone) and by native HarfBuzz version.
+# Packages and releases are still produced per SkiaSharp version.
 
 on:
   workflow_dispatch:
     inputs:
+      versions:
+        description: 'Comma/space separated SkiaSharp versions (e.g. 4.148.0,4.150.0); empty = use version or auto_sync'
+        required: false
+        default: ''
+        type: string
       version:
-        description: 'SkiaSharp version (e.g. 3.119.4)'
-        required: true
-        default: '3.119.4'
+        description: 'Single SkiaSharp version when versions is empty'
+        required: false
+        default: '4.159.0'
         type: string
       source_commit:
-        description: 'mono/SkiaSharp commit (empty = read it from the official nupkg nuspec)'
+        description: 'Source commit for a single version (empty = resolve from the release tag)'
         required: false
-        default: 'f568ac94dd768ef9a2f593537cfde2dd0d348ef5'
+        default: ''
+        type: string
+      auto_sync:
+        description: 'Select stable versions >= min_version that are missing from the ABI1.0 feed'
+        required: false
+        default: false
+        type: boolean
+      min_version:
+        description: 'Minimum version for auto_sync'
+        required: false
+        default: '4.148.0'
         type: string
       publish:
         description: 'Push packages to the ABI1.0 feed'
@@ -27,7 +43,7 @@ on:
         default: false
         type: boolean
       create_release:
-        description: 'Create the GitHub release'
+        description: 'Create a GitHub release for each version'
         required: true
         default: false
         type: boolean
@@ -47,87 +63,81 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '3.119.4' }}
-  SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || 'f568ac94dd768ef9a2f593537cfde2dd0d348ef5' }}
+  VERSIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.versions || '' }}
+  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '4.159.0' }}
+  SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || '' }}
+  AUTO_SYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_sync || 'false' }}
+  MIN_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.min_version || '4.148.0' }}
   PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || 'false' }}
   CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release || 'false' }}
   # Published by chenguohui/dotnet-buildtools-prereqs-docker (ghcr-publish.yml).
   # Slim lns8 toolchain + autotools + fontconfig sysroot + llvm-strip.
   # The .NET SDK is intentionally not baked in; the build step installs the
-  # version required by the target source's global.json.
+  # version required by the target source's global.json. Meson is installed by
+  # build-4x.cake for the HarfBuzz 9.0+ (autotools-free) source.
   BUILD_IMAGE: ghcr.io/chenguohui/dotnet-buildtools-prereqs-docker:azurelinux-3.0-llvm-22.1.8-cross-loongarch64-lns8-skiasharp
 
 jobs:
   resolve:
-    name: Resolve version and source
+    name: Resolve versions
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     outputs:
-      version: ${{ steps.resolve.outputs.version }}
-      source_commit: ${{ steps.resolve.outputs.source_commit }}
-      harfbuzz_version: ${{ steps.resolve.outputs.harfbuzz_version }}
-      dotnet_sdk_version: ${{ steps.resolve.outputs.dotnet_sdk_version }}
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      harfbuzz_matrix: ${{ steps.resolve.outputs.harfbuzz_matrix }}
+      version_matrix: ${{ steps.resolve.outputs.version_matrix }}
+      versions: ${{ steps.resolve.outputs.versions }}
+      has_work: ${{ steps.resolve.outputs.has_work }}
       publish: ${{ steps.resolve.outputs.publish }}
       create_release: ${{ steps.resolve.outputs.create_release }}
     steps:
-      - name: Resolve version, source commit and dependency versions
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          fetch-depth: 1
+
+      - name: Resolve version matrices
         id: resolve
         run: |
           set -euo pipefail
-          version="$VERSION"
-          source_commit="$SOURCE_COMMIT"
+          python3 ci/scripts/abi1/resolve_versions.py
 
-          if [ -z "$source_commit" ]; then
-            curl -fL --retry 3 -o /tmp/skia-native.nupkg \
-              "https://api.nuget.org/v3-flatcontainer/skiasharp.nativeassets.linux/${version}/skiasharp.nativeassets.linux.${version}.nupkg"
-            source_commit=$(unzip -p /tmp/skia-native.nupkg SkiaSharp.NativeAssets.Linux.nuspec \
-              | sed -n 's/.*commit="\([0-9a-f]\{40\}\)".*/\1/p' | head -1)
-            [ -n "$source_commit" ] || { echo "::error::could not read repository commit from the nupkg"; exit 1; }
-          fi
+  prepare-tags:
+    name: Prepare release tags
+    needs: resolve
+    if: needs.resolve.outputs.has_work == 'true' && needs.resolve.outputs.create_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: true
 
-          git init -q target
-          git -C target remote add origin https://github.com/mono/SkiaSharp.git
-          if ! git -C target fetch --no-tags --depth=1 origin "$source_commit"; then
-            git -C target fetch --no-tags --depth=1 origin "release/${version}"
-            [ "$(git -C target rev-parse FETCH_HEAD)" = "$source_commit" ] \
-              || { echo "::error::release/${version} does not point at ${source_commit}"; exit 1; }
-          fi
-          git -C target checkout -q --detach FETCH_HEAD
-
-          hb_version=$(awk '$1=="HarfBuzzSharp.NativeAssets.Linux" && $2=="nuget" { print $3 }' target/scripts/VERSIONS.txt)
-          [ -n "$hb_version" ] || { echo "::error::HarfBuzzSharp.NativeAssets.Linux version not found"; exit 1; }
-          sdk_version=$(python3 -I -c 'import json; print(json.load(open("target/global.json"))["sdk"]["version"])')
-
-          {
-            echo "version=${version}"
-            echo "source_commit=${source_commit}"
-            echo "harfbuzz_version=${hb_version}"
-            echo "dotnet_sdk_version=${sdk_version}"
-            echo "publish=${PUBLISH}"
-            echo "create_release=${CREATE_RELEASE}"
-          } >> "$GITHUB_OUTPUT"
+      - name: Create missing tags
+        env:
+          VERSION_MATRIX: ${{ needs.resolve.outputs.version_matrix }}
+        run: |
+          set -euo pipefail
+          python3 scripts/abi1/create_tags.py
 
   build:
-    name: Build ${{ matrix.artifact }}
+    name: Build ${{ matrix.milestone }} (${{ matrix.variant }})
     needs: resolve
+    if: needs.resolve.outputs.has_work == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     permissions:
       contents: read
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - variant: lns8
-            target: Default
-            verify_args: --verifyIncluded=fontconfig
-            gn_args: ''
-            artifact: lns8
-          - variant: lns8nodeps
-            target: libSkiaSharp
-            verify_args: --verifyExcluded=fontconfig
-            gn_args: '--gnArgs=skia_use_fontconfig=false'
-            artifact: lns8nodeps
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.resolve.outputs.build_matrix) }}
     steps:
       - name: Checkout CI scripts
         uses: actions/checkout@v4
@@ -145,15 +155,22 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: mono/SkiaSharp
-          ref: ${{ needs.resolve.outputs.source_commit }}
+          ref: ${{ matrix.source_commit }}
           path: src
           submodules: recursive
           fetch-depth: 1
 
       - name: Install lns8 build script
         run: |
+          set -euo pipefail
           mkdir -p src/native/linux-lns8
-          cp ci/scripts/abi1/native/linux-lns8/build.cake src/native/linux-lns8/build.cake
+          if [ -f src/scripts/infra/native/shared/native-shared.cake ]; then
+            cp ci/scripts/abi1/native/linux-lns8/build-4x.cake src/native/linux-lns8/build.cake
+            echo "using the 4.x build script (scripts/infra helpers, Meson HarfBuzz)"
+          else
+            cp ci/scripts/abi1/native/linux-lns8/build.cake src/native/linux-lns8/build.cake
+            echo "using the 3.x build script (scripts/cake helpers, autotools HarfBuzz)"
+          fi
 
       - name: Disable musttail for LoongArch old-world
         # The Loongson LLVM fork cannot lower [[clang::musttail]] on
@@ -165,6 +182,37 @@ jobs:
           grep -q '#define SK_HAS_MUSTTAIL 1' "$header"
           sed -i 's/#define SK_HAS_MUSTTAIL 1/#define SK_HAS_MUSTTAIL 0/' "$header"
           grep -n 'SK_HAS_MUSTTAIL' "$header"
+
+      - name: Disable LASX for baseline LoongArch
+        # Skia m148+ ships LASX (256-bit vector) kernels compiled with -mlasx,
+        # and the runtime dispatch calls their Init functions. ABI1.0 requires
+        # baseline LoongArch (the static gate rejects xvadd), so compile the
+        # LASX files empty and drop the dispatch calls.
+        run: |
+          set -euo pipefail
+          skia=src/externals/skia
+          for f in \
+            "$skia/src/core/SkOpts.cpp" \
+            "$skia/src/core/SkBitmapProcState_opts.cpp" \
+            "$skia/src/core/SkBlitRow_opts.cpp" \
+            "$skia/src/core/SkSwizzler_opts.cpp"; do
+            [ -f "$f" ] || continue
+            sed -i '/SkCpu::Supports(SkLoongArch::ASX)/s/^/\/\//' "$f"
+          done
+          for f in \
+            "$skia/src/opts/SkOpts_lasx.cpp" \
+            "$skia/src/core/SkBitmapProcState_opts_lasx.cpp" \
+            "$skia/src/core/SkBlitRow_opts_lasx.cpp" \
+            "$skia/src/core/SkSwizzler_opts_lasx.cpp"; do
+            [ -f "$f" ] || continue
+            sed -i 's/^#if !defined(SK_ENABLE_OPTIMIZE_SIZE)$/#if 0 \/\/ LASX disabled for ABI1.0 baseline/' "$f"
+            sed -i 's/^#if defined(SK_CPU_LOONGARCH) && !defined(SK_ENABLE_OPTIMIZE_SIZE)$/#if 0 \/\/ LASX disabled for ABI1.0 baseline/' "$f"
+          done
+          grep -H -n 'LASX disabled for ABI1.0 baseline' \
+            "$skia/src/opts/SkOpts_lasx.cpp" \
+            "$skia/src/core/SkBitmapProcState_opts_lasx.cpp" \
+            "$skia/src/core/SkBlitRow_opts_lasx.cpp" \
+            "$skia/src/core/SkSwizzler_opts_lasx.cpp" 2>/dev/null || true
 
       - name: Pull build image
         id: docker
@@ -187,14 +235,14 @@ jobs:
           end=$(date +%s)
           echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
 
-      - name: Build native libraries
+      - name: Build native library
         id: build
         env:
           TARGET: ${{ matrix.target }}
           VARIANT: ${{ matrix.variant }}
           VERIFY_ARGS: ${{ matrix.verify_args }}
           GN_ARGS: ${{ matrix.gn_args }}
-          DOTNET_SDK_VERSION: ${{ needs.resolve.outputs.dotnet_sdk_version }}
+          DOTNET_SDK_VERSION: ${{ matrix.dotnet_sdk_version }}
         run: |
           set -euo pipefail
           start=$(date +%s)
@@ -225,31 +273,25 @@ jobs:
           set -euo pipefail
           mkdir -p artifacts
           start=$(date +%s)
+          so="src/output/native/${{ matrix.variant }}/loongarch64/libSkiaSharp.so"
+          [ -f "$so" ] || { echo "::error::missing $so"; exit 1; }
           if [ "${{ matrix.variant }}" = "lns8" ]; then
-            for so in src/output/native/lns8/loongarch64/*.so; do
-              case "$(basename "$so")" in
-                libSkiaSharp.so)    mode=fontconfig ;;
-                libHarfBuzzSharp.so) mode=harfbuzz ;;
-                *)                  mode=any ;;
-              esac
-              ci/scripts/abi1/verify-abi1-elf.sh "$so" "$mode" | tee -a artifacts/gate.txt
-              cp "$so" artifacts/
-            done
+            mode=fontconfig
           else
-            so=src/output/native/lns8nodeps/loongarch64/libSkiaSharp.so
-            ci/scripts/abi1/verify-abi1-elf.sh "$so" nofontconfig | tee -a artifacts/gate.txt
-            cp "$so" artifacts/
+            mode=nofontconfig
           fi
+          ci/scripts/abi1/verify-abi1-elf.sh "$so" "$mode" | tee -a artifacts/gate.txt
+          cp "$so" artifacts/
           end=$(date +%s)
           echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
 
       - name: Write build report
         run: |
           {
-            echo "### Build: ${{ matrix.variant }}"
+            echo "### Build: ${{ matrix.milestone }} (${{ matrix.variant }})"
             echo
-            echo "- target: ${{ matrix.target }}"
-            echo "- source commit: \`${{ needs.resolve.outputs.source_commit }}\`"
+            echo "- SkiaSharp: ${{ matrix.build_version }}"
+            echo "- source commit: \`${{ matrix.source_commit }}\`"
             echo "- skia submodule: \`$(git -C src rev-parse HEAD:externals/skia)\`"
             echo "- build image pull: ${{ steps.docker.outputs.seconds }}s"
             echo "- cake build: ${{ steps.build.outputs.seconds }}s"
@@ -258,19 +300,25 @@ jobs:
             cat artifacts/gate.txt
           } > artifacts/report.md
 
-      - name: Upload build artifacts
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: abi1-${{ matrix.artifact }}
+          name: ${{ matrix.artifact }}
           path: artifacts/
+          retention-days: 7
 
-  package:
-    name: Repack packages
-    needs: [resolve, build]
+  harfbuzz:
+    name: Build HarfBuzz ${{ matrix.harfbuzz_native }}
+    needs: resolve
+    if: needs.resolve.outputs.has_work == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 240
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJson(needs.resolve.outputs.harfbuzz_matrix) }}
     steps:
       - name: Checkout CI scripts
         uses: actions/checkout@v4
@@ -278,16 +326,157 @@ jobs:
           path: ci
           fetch-depth: 1
 
-      - name: Download build artifacts
+      - name: Prepare scripts
+        run: chmod +x ci/scripts/abi1/verify-abi1-elf.sh
+
+      - name: Free disk space
+        run: pwsh -NoLogo -NoProfile -File ci/scripts/infra/native/shared/free-disk-space.ps1
+
+      - name: Checkout target source
+        uses: actions/checkout@v4
+        with:
+          repository: mono/SkiaSharp
+          ref: ${{ matrix.source_commit }}
+          path: src
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install lns8 build script
+        run: |
+          set -euo pipefail
+          mkdir -p src/native/linux-lns8
+          if [ -f src/scripts/infra/native/shared/native-shared.cake ]; then
+            cp ci/scripts/abi1/native/linux-lns8/build-4x.cake src/native/linux-lns8/build.cake
+            echo "using the 4.x build script (Meson HarfBuzz)"
+          else
+            cp ci/scripts/abi1/native/linux-lns8/build.cake src/native/linux-lns8/build.cake
+            echo "using the 3.x build script (autotools HarfBuzz)"
+          fi
+
+      - name: Pull build image
+        id: docker
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          ok=0
+          for attempt in 1 2 3; do
+            if docker pull "$BUILD_IMAGE"; then
+              ok=1
+              break
+            fi
+            echo "::warning::build image pull attempt ${attempt} failed; retrying in 30s"
+            sleep 30
+          done
+          if [ "$ok" != "1" ]; then
+            echo "::error::build image pull failed after 3 attempts"
+            exit 1
+          fi
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Build HarfBuzz
+        id: build
+        env:
+          DOTNET_SDK_VERSION: ${{ matrix.dotnet_sdk_version }}
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          docker run --rm \
+            -v "$PWD/src:/work" -w /work \
+            -e DOTNET_SDK_VERSION \
+            -e DOTNET_CLI_TELEMETRY_OPTOUT=1 \
+            -e DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 \
+            "$BUILD_IMAGE" \
+            bash -euo pipefail -lc '
+              export DOTNET_ROOT=/usr/local/dotnet
+              export PATH="$DOTNET_ROOT:$PATH"
+              if ! command -v dotnet >/dev/null 2>&1; then
+                curl -fsSL --retry 3 https://builds.dotnet.microsoft.com/dotnet/scripts/v1/dotnet-install.sh -o /tmp/dotnet-install.sh
+                bash /tmp/dotnet-install.sh --version "$DOTNET_SDK_VERSION" --install-dir "$DOTNET_ROOT"
+                rm -f /tmp/dotnet-install.sh
+              fi
+              dotnet --version
+              dotnet tool restore
+              dotnet cake native/linux-lns8/build.cake --target=libHarfBuzzSharp --configuration=Release --buildarch=loongarch64 --variant=lns8 --verifyGlibcMax=2.28
+            '
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Static ABI1.0 ELF gate
+        id: gate
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          start=$(date +%s)
+          so=src/output/native/lns8/loongarch64/libHarfBuzzSharp.so
+          [ -f "$so" ] || { echo "::error::missing $so"; exit 1; }
+          ci/scripts/abi1/verify-abi1-elf.sh "$so" harfbuzz | tee -a artifacts/gate.txt
+          cp "$so" artifacts/
+          end=$(date +%s)
+          echo "seconds=$((end - start))" >> "$GITHUB_OUTPUT"
+
+      - name: Write build report
+        run: |
+          {
+            echo "### Build: HarfBuzz ${{ matrix.harfbuzz_native }}"
+            echo
+            echo "- SkiaSharp source: ${{ matrix.build_version }}"
+            echo "- source commit: \`${{ matrix.source_commit }}\`"
+            echo "- build image pull: ${{ steps.docker.outputs.seconds }}s"
+            echo "- cake build: ${{ steps.build.outputs.seconds }}s"
+            echo "- ELF gate: ${{ steps.gate.outputs.seconds }}s"
+            echo
+            cat artifacts/gate.txt
+          } > artifacts/report.md
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: artifacts/
+          retention-days: 7
+
+  package:
+    name: Package ${{ matrix.version }}
+    needs: [resolve, build, harfbuzz]
+    if: needs.resolve.outputs.has_work == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJson(needs.resolve.outputs.version_matrix) }}
+    steps:
+      - name: Checkout CI scripts
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          fetch-depth: 1
+
+      - name: Download lns8 build
         uses: actions/download-artifact@v4
         with:
-          pattern: abi1-*
-          path: artifacts
+          name: abi1-${{ matrix.milestone }}-lns8
+          path: artifacts/abi1-lns8
+
+      - name: Download lns8nodeps build
+        uses: actions/download-artifact@v4
+        with:
+          name: abi1-${{ matrix.milestone }}-lns8nodeps
+          path: artifacts/abi1-lns8nodeps
+
+      - name: Download HarfBuzz build
+        uses: actions/download-artifact@v4
+        with:
+          name: abi1-hb-${{ matrix.harfbuzz_native }}
+          path: artifacts/abi1-hb
 
       - name: Download official packages
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+          VERSION: ${{ matrix.version }}
+          HB_VERSION: ${{ matrix.harfbuzz_package }}
         run: |
           set -euo pipefail
           mkdir -p packages output/abi1
@@ -300,8 +489,8 @@ jobs:
 
       - name: Repack packages
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+          VERSION: ${{ matrix.version }}
+          HB_VERSION: ${{ matrix.harfbuzz_package }}
         run: |
           set -euo pipefail
           pwsh -NoLogo -NoProfile -File ci/scripts/abi1/repack-abi1.ps1 \
@@ -318,15 +507,15 @@ jobs:
             -RemoveSignature
           pwsh -NoLogo -NoProfile -File ci/scripts/abi1/repack-abi1.ps1 \
             -PackagePath "packages/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
-            -AssetPath "artifacts/abi1-lns8/libHarfBuzzSharp.so" \
+            -AssetPath "artifacts/abi1-hb/libHarfBuzzSharp.so" \
             -OutputPath "output/abi1/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
             -AssetEntry "runtimes/linux-loongarch64/native/libHarfBuzzSharp.so" \
             -RemoveSignature
 
       - name: Verify repacked assets
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+          VERSION: ${{ matrix.version }}
+          HB_VERSION: ${{ matrix.harfbuzz_package }}
         run: |
           set -euo pipefail
           check_asset() {
@@ -343,27 +532,28 @@ jobs:
             "$(sha256sum artifacts/abi1-lns8nodeps/libSkiaSharp.so | awk '{print $1}')"
           check_asset "output/abi1/HarfBuzzSharp.NativeAssets.Linux.${HB_VERSION}.nupkg" \
             "runtimes/linux-loongarch64/native/libHarfBuzzSharp.so" \
-            "$(sha256sum artifacts/abi1-lns8/libHarfBuzzSharp.so | awk '{print $1}')"
-
-      - name: Push to ABI1.0 feed
-        if: needs.resolve.outputs.publish == 'true'
-        env:
-          NUGET_API_KEY: ${{ secrets.LOONGSON_API_KEY_NUGET }}
-        run: |
-          set -euo pipefail
-          dotnet nuget push "$PWD/output/abi1/"*.nupkg \
-            --source http://nuget.loongnix.cn/api/v2/package \
-            --api-key "$NUGET_API_KEY" \
-            --skip-duplicate \
-            --allow-insecure-connections
+            "$(sha256sum artifacts/abi1-hb/libHarfBuzzSharp.so | awk '{print $1}')"
 
       - name: Write package report
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          HB_VERSION: ${{ needs.resolve.outputs.harfbuzz_version }}
+          VERSION: ${{ matrix.version }}
+          SOURCE_COMMIT: ${{ matrix.source_commit }}
+          MILESTONE: ${{ matrix.milestone }}
+          BUILD_VERSION: ${{ matrix.build_version }}
+          HB_VERSION: ${{ matrix.harfbuzz_package }}
+          HB_NATIVE: ${{ matrix.harfbuzz_native }}
+          PUBLISH: ${{ needs.resolve.outputs.publish }}
         run: |
           set -euo pipefail
           {
+            echo "### Package: SkiaSharp ${VERSION}"
+            echo
+            echo "- source commit: \`${SOURCE_COMMIT}\`"
+            echo "- Skia: ${MILESTONE} (native built from ${BUILD_VERSION})"
+            echo "- HarfBuzzSharp: ${HB_VERSION} (native ${HB_NATIVE})"
+            echo
+            cat artifacts/abi1-lns8/report.md artifacts/abi1-lns8nodeps/report.md artifacts/abi1-hb/report.md 2>/dev/null || true
+            echo
             echo "### Packages"
             echo
             echo "| Package | SHA256 | Size |"
@@ -372,65 +562,77 @@ jobs:
               echo "| \`$(basename "$pkg")\` | \`$(sha256sum "$pkg" | awk '{print $1}')\` | $(stat -c '%s' "$pkg") |"
             done
             echo
-            echo "- feed: http://nuget.loongnix.cn/v3/index.json"
-            echo "- pushed: ${{ needs.resolve.outputs.publish }}"
+            echo "- feed: https://nuget.loongnix.cn/v3/index.json"
+            echo "- pushed: ${PUBLISH}"
           } > package-report.md
 
       - name: Upload packages
         uses: actions/upload-artifact@v4
         with:
-          name: abi1-packages
+          name: abi1-packages-${{ matrix.version }}
           path: |
             output/abi1/*.nupkg
             package-report.md
+          retention-days: 7
+
+  publish:
+    name: Push packages to ABI1.0 feed
+    needs: [resolve, package]
+    if: needs.resolve.outputs.has_work == 'true' && needs.resolve.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: abi1-packages-*
+          path: packages
+          merge-multiple: true
+
+      - name: Push to ABI1.0 feed
+        env:
+          NUGET_API_KEY: ${{ secrets.LOONGSON_API_KEY_NUGET }}
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(find packages -type f -name '*.nupkg' | sort)
+          [ "${#packages[@]}" -gt 0 ] || { echo "::error::no nupkg files found"; exit 1; }
+          for pkg in "${packages[@]}"; do
+            echo "pushing $(basename "$pkg")"
+            dotnet nuget push "$pkg" \
+              --source http://nuget.loongnix.cn/api/v2/package \
+              --api-key "$NUGET_API_KEY" \
+              --skip-duplicate \
+              --allow-insecure-connections
+          done
 
   release:
-    name: Create release
-    needs: [resolve, package]
-    if: needs.resolve.outputs.create_release == 'true'
+    name: Release ${{ matrix.version }}
+    needs: [resolve, package, prepare-tags]
+    if: needs.resolve.outputs.has_work == 'true' && needs.resolve.outputs.create_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix: ${{ fromJson(needs.resolve.outputs.version_matrix) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          fetch-tags: true
-          persist-credentials: true
+          fetch-depth: 1
 
-      - name: Download artifacts
+      - name: Download packages
         uses: actions/download-artifact@v4
         with:
-          pattern: abi1-*
-          path: release-assets
-
-      - name: Create tag
-        env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.resolve.outputs.source_commit }}
-        run: |
-          set -euo pipefail
-          tag="v${VERSION}"
-          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-            existing=$(git rev-parse "refs/tags/${tag}^{commit}")
-            [ "$existing" = "$SOURCE_COMMIT" ] \
-              || { echo "::error::${tag} points to ${existing}, expected ${SOURCE_COMMIT}"; exit 1; }
-          else
-            if ! git fetch --no-tags --depth=1 https://github.com/mono/SkiaSharp.git "$SOURCE_COMMIT"; then
-              git fetch --no-tags --depth=1 https://github.com/mono/SkiaSharp.git "release/${VERSION}"
-              [ "$(git rev-parse FETCH_HEAD)" = "$SOURCE_COMMIT" ] \
-                || { echo "::error::release/${VERSION} does not point at ${SOURCE_COMMIT}"; exit 1; }
-            fi
-            git tag "$tag" "$SOURCE_COMMIT"
-            git push origin "refs/tags/${tag}"
-          fi
+          name: abi1-packages-${{ matrix.version }}
+          path: release-assets/abi1-packages
 
       - name: Write release notes
         env:
-          VERSION: ${{ needs.resolve.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.resolve.outputs.source_commit }}
+          VERSION: ${{ matrix.version }}
+          SOURCE_COMMIT: ${{ matrix.source_commit }}
         run: |
           set -euo pipefail
           {
@@ -439,28 +641,20 @@ jobs:
             echo "- ABI: ABI1.0 / old-world / glibc 2.28 / \`ld.so.1\`"
             echo "- Source: \`mono/SkiaSharp@${SOURCE_COMMIT}\`"
             echo "- Workflow: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo "- Feed: http://nuget.loongnix.cn/v3/index.json"
+            echo "- Feed: https://nuget.loongnix.cn/v3/index.json"
             echo
-            echo "## Build and ELF checks"
-            echo
-            cat release-assets/abi1-lns8/report.md release-assets/abi1-lns8nodeps/report.md 2>/dev/null || true
-            echo
-            echo "## Packages"
-            echo
-            # upload-artifact preserves the output/abi1/ subdirectory.
-            find release-assets/abi1-packages -type f -name package-report.md -exec cat {} + 2>/dev/null || true
+            cat release-assets/abi1-packages/package-report.md 2>/dev/null || true
           } > release-notes.md
 
       - name: Create or update release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          VERSION: ${{ matrix.version }}
         run: |
           set -euo pipefail
           tag="v${VERSION}"
-          # upload-artifact keeps the output/abi1/ subdirectory under the artifact.
           mapfile -t assets < <(find release-assets/abi1-packages -type f -name '*.nupkg' | sort)
-          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no nupkg files found under release-assets/abi1-packages"; exit 1; }
+          [ "${#assets[@]}" -gt 0 ] || { echo "::error::no nupkg files found"; exit 1; }
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release edit "$tag" \
               --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \

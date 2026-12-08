@@ -20,18 +20,31 @@ though its glibc is newer. ABI1.0 does not need a musl variant; the official
 
 ## Files
 
-- `native/linux-lns8/build.cake` — copied into the target source tree;
-  loads that tree's `scripts/cake/shared.cake` and calls its
+- `native/linux-lns8/build.cake` — 3.x wrapper, copied into the target source
+  tree; loads that tree's `scripts/cake/shared.cake` and calls its
   `native/linux/build.cake` with the lns8 sysroot, `-stdlib=libstdc++`,
-  `lld`, and `ld.so.1`. SkiaSharp is built with GN; HarfBuzzSharp is built
-  out-of-tree with upstream `autogen.sh` + `make` because Skia's
-  `HarfBuzzSharp` GN target produces an invalid/small ELF
-  (mono/SkiaSharp#2117). Both `.so`s are stripped.
+  `lld`, and `ld.so.1`. HarfBuzzSharp is built out-of-tree with upstream
+  `autogen.sh` + `make`.
+- `native/linux-lns8/build-4x.cake` — 4.x wrapper. The Cake helpers moved to
+  `scripts/infra/`, HarfBuzz 9.0+ has no autotools, and upstream uses
+  `-stdlib=libc++`; this wrapper loads `scripts/infra/shared/shared.cake`
+  and builds HarfBuzzSharp with upstream Meson. Because the lns8 sysroot has
+  libc++ headers/libc++.a but no libc++abi (its libc++ is built against the
+  libstdc++ C++ ABI), it also links the shared `libstdc++.so.6` for the ABI
+  runtime. The workflow picks 3.x vs 4.x from the target tree
+  (`scripts/infra/native/shared/native-shared.cake` exists only in 4.x).
 - `verify-abi1-elf.sh` — static gate (OBJ-v0, ld.so.1, GLIBC <= 2.28,
   GLIBCXX <= 3.4.25, CXXABI <= 1.3.11, no `xvadd` 256-bit vectors).
 - `repack-abi1.ps1` — replaces the `runtimes/linux-loongarch64/native/*`
   asset in an official nupkg and removes the invalidated signature.
-- `.github/workflows/loongarch-abi1.yml` — build matrix, package, push, release.
+- `resolve_versions.py` — resolves a version list (or the versions missing
+  from the ABI1.0 feed) into the per-milestone build matrix, the per-native-
+  HarfBuzz build matrix, and the per-version package/release matrix.
+- `create_tags.py` — idempotently creates and pushes all `v<version>` tags in
+  one job (verifies existing tags, fetches missing commits without `--depth`
+  because pushing a tag behind a shallow boundary is rejected).
+- `.github/workflows/loongarch-abi1.yml` — version-list matrix, package,
+  push, release.
 
 ## Build image
 
@@ -48,37 +61,76 @@ additive tag over the slim LoongArch lns8 toolchain image and adds:
   `GCC_LIB_DIR`.
 
 The linux-x64 .NET SDK is deliberately not in the image: the workflow installs
-the version from the target source's `global.json` inside the container.
+the version from the target source's `global.json` inside the container. Meson
+is installed the same way by `build-4x.cake` (the image has `python3`,
+`ensurepip`, `ninja` and `llvm-strip`).
 
-## Version mapping (3.119.4)
+## Version mapping
 
-| Package | Version |
-|---|---|
-| `SkiaSharp.NativeAssets.Linux` | 3.119.4 |
-| `SkiaSharp.NativeAssets.Linux.NoDependencies` | 3.119.4 |
-| `HarfBuzzSharp.NativeAssets.Linux` | 8.3.1.5 (native HarfBuzz 8.3.1, SONAME `libharfbuzz.so.0`) |
+The workflow resolves each SkiaSharp version from its release tag (falling
+back to the nupkg nuspec), then reads that source tree's `scripts/VERSIONS.txt`
+for the Skia milestone and the coupled HarfBuzzSharp version. The ABI1.0 ELF
+therefore matches the managed package's C API; nothing is built from the
+fork's `main`.
 
-The workflow resolves the SkiaSharp source commit from the official nupkg's
-nuspec (`repository commit`), so the ABI1.0 ELF matches the managed package's
-C API. It does not build from the fork's `main`.
+| SkiaSharp line | HarfBuzzSharp | native HarfBuzz | HarfBuzz build |
+|---|---|---|---|
+| 3.119.4 | 8.3.1.5 | 8.3.1 | autotools |
+| 4.148.0 | 14.2.0 | 14.2.0 | Meson |
+| 4.150.x-4.154.x | 14.2.1.x | 14.2.1 | Meson |
+| 4.155.x-4.157.x | 14.4.0.x | 14.4.0 | Meson |
+| 4.158.x-4.159.x | 15.0.0.x | 15.0.0 | Meson |
 
-## Build variants
+## Build variants and batching
 
-- `lns8` — fontconfig-enabled SkiaSharp + HarfBuzzSharp.
+- `lns8` — fontconfig-enabled SkiaSharp.
 - `lns8nodeps` — `skia_use_fontconfig=false` SkiaSharp (`NoDependencies`).
+- HarfBuzzSharp is compiled once per native version from
+  `third_party/externals/harfbuzz`, not from Skia's GN target (mono/SkiaSharp#2117).
+  Its debug build is stripped to roughly 1.5 MB.
+- Skia m148+ ships LASX (256-bit vector) kernels. For ABI1.0 they are compiled
+  empty and their runtime dispatch calls are removed; `HWCAP_LOONGARCH_LSX`/
+  `LASX` are defined as 0 because the glibc 2.28 sysroot headers do not define
+  them. This keeps the library baseline LoongArch (the static gate rejects
+  `xvadd`).
 
-The two variants run as parallel matrix jobs. The regular job builds
-`libSkiaSharp.so` and `libHarfBuzzSharp.so`; the nodeps job builds only
-`libSkiaSharp.so`. HarfBuzzSharp comes from the upstream HarfBuzz autotools
-build (`third_party/externals/harfbuzz`), not Skia's GN target; its 40 MB
-debug build is stripped to roughly 1.5 MB.
+Native jobs are deduplicated: every stable version in one Skia milestone has
+`libSkiaSharp increment = 0`, so a single build (from the highest requested
+patch) covers all patch releases of that milestone. HarfBuzz is built once per
+native version. Packages and GitHub Releases are still produced per SkiaSharp
+version.
+
+The workflow accepts:
+
+- `versions` — a comma/space separated version list (preview/rc versions are
+  ignored);
+- `version` — a single version when `versions` is empty;
+- `auto_sync=true` — select stable versions `>= min_version` whose
+  `SkiaSharp.NativeAssets.Linux`, `NoDependencies`, or `HarfBuzzSharp`
+  package is missing from the ABI1.0 feed.
+
+For the full 4.x backfill: dispatch with `auto_sync=true`,
+`min_version=4.148.0`. For later releases, the same dispatch picks up only the
+new versions.
+
+```bash
+# Dry run for a subset (no feed push, no releases)
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f versions=4.148.0,4.150.7,4.159.0 -f publish=false -f create_release=false
+
+# Full 4.x backfill (builds per milestone, packages and releases per version)
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f auto_sync=true -f min_version=4.148.0 -f publish=true -f create_release=true
+```
 
 ## Release
 
 Tag `v<version>` (e.g. `v3.119.4`) points at the official source commit. The
-GitHub Release in `chenguohui/SkiaSharp` is titled
-`SkiaSharp <version> — LoongArch ABI1.0 (lns8)` and includes the nupkgs plus
-the build/ELF/package report.
+`prepare-tags` job creates and pushes all tags once for the batch (idempotent:
+existing tags are verified, mismatches fail the job). The per-version release
+matrix then creates one GitHub Release per version in `chenguohui/SkiaSharp`,
+titled `SkiaSharp <version> — LoongArch ABI1.0 (lns8)`, containing the nupkgs
+plus the build/ELF/package report.
 
 ## Caveats
 
