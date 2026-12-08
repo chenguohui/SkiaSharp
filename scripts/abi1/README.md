@@ -100,46 +100,47 @@ patch) covers all patch releases of that milestone. HarfBuzz is built once per
 native version. Packages and GitHub Releases are still produced per SkiaSharp
 version.
 
-The workflow accepts:
+The workflow accepts two inputs:
 
-- `versions` — a comma/space separated version list (preview/rc versions are
-  ignored);
-- `milestones` — an optional comma-separated milestone filter (e.g.
-  `m148,m150`). Use it to process a large batch in smaller groups under the
-  Actions concurrency limit;
-- `version` — a single version when `versions` is empty;
-- `auto_sync=true` — select stable versions `>= min_version` whose
-  `SkiaSharp.NativeAssets.Linux`, `NoDependencies`, or `HarfBuzzSharp`
-  package is missing from the ABI1.0 feed.
+- `versions` — explicit versions (`4.148.0,4.150.7`), milestone groups
+  (`m148,m150` selects every stable version of those milestones), or `auto`
+  (stable 4.x versions missing from the feed and, in `mode=release`, versions
+  whose GitHub Release is missing). Preview/rc versions are ignored.
+- `mode` — `dry-run` (build/package only), `publish` (push packages to the
+  ABI1.0 feed), or `release` (push + one GitHub Release per version). Default
+  is `dry-run`.
 
-For the full 4.x backfill: dispatch with `auto_sync=true`,
-`min_version=4.148.0`. For later releases, the same dispatch picks up only the
-new versions.
+For a fresh 4.x backfill use `-f versions=auto -f mode=release`; later
+releases are picked up by the same dispatch. To re-make existing versions
+(the push overwrites the feed package where the feed permits it), pass the
+versions or milestone groups explicitly.
 
 ```bash
-# Dry run for a subset (no feed push, no releases)
+# Dry run
 gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
-  -f versions=4.148.0,4.150.7,4.159.0 -f publish=false -f create_release=false
+  -f versions=4.159.0 -f mode=dry-run
 
-# Full 4.x backfill (builds per milestone, packages and releases per version)
+# Explicit versions: push to the feed and create releases
 gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
-  -f auto_sync=true -f min_version=4.148.0 -f publish=true -f create_release=true
+  -f versions=4.148.0,4.150.7 -f mode=release
 
-# Large batches: dispatch one milestone group at a time and wait for it to
-# finish. GitHub keeps only one running and one pending run per concurrency
-# group, so dispatching several runs at once cancels the earlier pending ones.
-# The fork sees about 12 concurrent jobs; smaller runs finish sooner and
-# isolate package/release failures.
-#
-# Use explicit versions to re-make an existing version (the push overwrites
-# the feed package where the feed permits it); use auto_sync + milestones for
-# new versions that are missing from the feed.
+# Milestone group: every stable version of those milestones
 gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
-  -f versions="$G1" -f publish=true -f create_release=true
+  -f versions=m148,m150,m151 -f mode=release
+
+# New / feed-missing versions
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f versions=auto -f mode=release
+
+# Large batches: dispatch one group at a time and wait before the next one.
+# GitHub keeps only one running and one pending run per concurrency group, so
+# dispatching several at once cancels the earlier pending runs.
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f versions=m148,m150,m151 -f mode=release
 gh run watch <run-id> --exit-status
 gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
-  -f versions="$G2" -f publish=true -f create_release=true
-# ... repeat for G3 and G4
+  -f versions=m152,m153,m154 -f mode=release
+# ... repeat for the remaining groups
 ```
 
 Same-day upstream releases (for example 4.158.2 and 4.159.1) can be

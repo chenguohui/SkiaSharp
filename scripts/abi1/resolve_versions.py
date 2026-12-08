@@ -120,6 +120,32 @@ def parse_milestone_list(raw):
     return milestones
 
 
+def parse_targets(raw):
+    """Split a VERSIONS value into (auto, versions, milestones).
+
+    Accepts explicit versions (4.148.0,4.150.7), milestones (m148,m150), and
+    the `auto` sentinel in one comma/space separated string.
+    """
+    if not raw:
+        return False, [], set()
+    auto = False
+    versions = []
+    milestones = set()
+    raw = re.sub(r"[\[\]\"'`,]", " ", raw)
+    for token in raw.split():
+        lower = token.lower()
+        if lower == "auto":
+            auto = True
+        elif re.fullmatch(r"[mM](\d+)", token):
+            milestones.add(f"m{int(token[1:])}")
+        elif STABLE_RE.match(token):
+            if token not in versions:
+                versions.append(token)
+        else:
+            warning(f"ignoring unknown target '{token}'")
+    return auto, sorted(versions, key=version_key), milestones
+
+
 def git(args, cwd=None):
     result = subprocess.run(
         ["git"] + args,
@@ -237,7 +263,7 @@ def resolve_one(repo_dir, version, source_commit_input):
     }
 
 
-def auto_sync_candidates(min_version, skia_versions, nodeps_versions):
+def stable_candidates(min_version):
     nuget_skia = nuget_versions("skiasharp")
     nuget_skia_native = nuget_versions("skiasharp.nativeassets.linux")
     nuget_nodeps = nuget_versions("skiasharp.nativeassets.linux.nodependencies")
@@ -251,12 +277,15 @@ def auto_sync_candidates(min_version, skia_versions, nodeps_versions):
         ),
         key=version_key,
     )
-    candidates = [
+    return [
         version
         for version in candidates
         if version in nuget_skia_native and version in nuget_nodeps
     ]
 
+
+def auto_sync_candidates(min_version, skia_versions, nodeps_versions):
+    candidates = stable_candidates(min_version)
     missing = [
         version
         for version in candidates
@@ -265,24 +294,53 @@ def auto_sync_candidates(min_version, skia_versions, nodeps_versions):
     return candidates, missing
 
 
+def github_release_versions(repo, token):
+    if not repo or not token:
+        warning("GITHUB_REPOSITORY/GH_TOKEN not set; skipping release detection")
+        return set()
+    url = f"https://api.github.com/repos/{repo}/releases?per_page=100"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "skiasharp-abi1-ci",
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError) as error:
+        warning(f"could not list GitHub releases: {error}")
+        return set()
+    return {
+        item["tag_name"][1:] if item["tag_name"].startswith("v") else item["tag_name"]
+        for item in data
+        if item.get("tag_name")
+    }
+
+
 def main():
-    raw_versions = env("VERSIONS")
+    raw_targets = env("VERSIONS")
+    target_auto, explicit_versions, target_milestones = parse_targets(raw_targets)
     single_version = env("VERSION")
     source_commit_input = env("SOURCE_COMMIT")
-    auto_sync = env("AUTO_SYNC").lower() == "true"
+    auto_sync = target_auto or env("AUTO_SYNC").lower() == "true"
     min_version = env("MIN_VERSION", DEFAULT_MIN_VERSION)
-    selected_milestones = parse_milestone_list(env("MILESTONES"))
+    selected_milestones = target_milestones | parse_milestone_list(env("MILESTONES"))
     publish = env("PUBLISH", "false")
     create_release = env("CREATE_RELEASE", "false")
 
-    if raw_versions:
-        requested = parse_version_list(raw_versions)
-        if not requested:
-            fail(f"no stable versions found in VERSIONS='{raw_versions}'")
+    if target_auto and explicit_versions:
+        fail("VERSIONS cannot mix 'auto' with explicit versions")
+    if not STABLE_RE.match(min_version):
+        fail(f"invalid MIN_VERSION='{min_version}'")
+
+    auto_sync_missing = set()
+    if explicit_versions:
+        requested = explicit_versions
         log(f"explicit versions: {' '.join(requested)}")
     elif auto_sync:
-        if not STABLE_RE.match(min_version):
-            fail(f"invalid MIN_VERSION='{min_version}'")
         log(f"auto sync: stable versions >= {min_version} missing from the ABI1.0 feed")
         try:
             feed_skia = feed_versions("skiasharp.nativeassets.linux")
@@ -293,17 +351,49 @@ def main():
         if not candidates:
             warning(f"no stable SkiaSharp versions >= {min_version} found on nuget.org")
         auto_sync_missing = set(missing)
+        # In release mode also select versions whose GitHub Release is missing,
+        # so one `auto` run can finish a batch whose feed packages already exist.
+        if create_release == "true":
+            existing_releases = github_release_versions(
+                env("GITHUB_REPOSITORY"),
+                env("GH_TOKEN") or env("GITHUB_TOKEN"),
+            )
+            if existing_releases:
+                missing_releases = [
+                    version for version in candidates if version not in existing_releases
+                ]
+                auto_sync_missing |= set(missing_releases)
+                log(
+                    "missing releases: "
+                    + (
+                        " ".join(missing_releases)
+                        if missing_releases
+                        else "(none)"
+                    )
+                )
         # Resolve every candidate so HarfBuzz-only gaps are detected too; filter
         # down to the actual work after the metadata is known.
         requested = candidates
         log(f"auto sync candidates: {' '.join(candidates) if candidates else '(none)'}")
         log(f"SkiaSharp gaps: {' '.join(sorted(missing, key=version_key)) if missing else '(none)'}")
+    elif selected_milestones:
+        # Milestone groups select every stable version of those milestones, not
+        # just the feed-missing ones, so a group can be re-made/released.
+        log(
+            "milestone groups: "
+            f"{','.join(sorted(selected_milestones))} "
+            f"(all stable versions >= {min_version})"
+        )
+        requested = stable_candidates(min_version)
+        if not requested:
+            warning(f"no stable SkiaSharp versions >= {min_version} found on nuget.org")
+        log(f"milestone candidates: {' '.join(requested) if requested else '(none)'}")
     elif single_version:
         if not STABLE_RE.match(single_version):
             fail(f"VERSION='{single_version}' is not a stable version")
         requested = [single_version]
     else:
-        fail("no versions requested: set VERSIONS, VERSION, or AUTO_SYNC")
+        fail("no targets requested: set VERSIONS to versions, m<num> milestones, or auto")
 
     if source_commit_input and len(requested) > 1:
         fail("SOURCE_COMMIT can only be used with a single version")

@@ -13,45 +13,19 @@ on:
   workflow_dispatch:
     inputs:
       versions:
-        description: 'Comma/space separated SkiaSharp versions (e.g. 4.148.0,4.150.0); empty = use version or auto_sync'
-        required: false
-        default: ''
-        type: string
-      milestones:
-        description: 'Optional comma-separated milestones to include (e.g. m148,m150); empty = all resolved versions'
-        required: false
-        default: ''
-        type: string
-      version:
-        description: 'Single SkiaSharp version when versions is empty'
-        required: false
+        description: 'Versions (4.148.0,4.150.7), milestone groups (m148,m150), or auto (stable 4.x missing from the feed)'
+        required: true
         default: '4.159.0'
         type: string
-      source_commit:
-        description: 'Source commit for a single version (empty = resolve from the release tag)'
-        required: false
-        default: ''
-        type: string
-      auto_sync:
-        description: 'Select stable versions >= min_version that are missing from the ABI1.0 feed'
-        required: false
-        default: false
-        type: boolean
-      min_version:
-        description: 'Minimum version for auto_sync'
-        required: false
-        default: '4.148.0'
-        type: string
-      publish:
-        description: 'Push packages to the ABI1.0 feed'
+      mode:
+        description: 'dry-run = build/package only; publish = push to the feed; release = push + GitHub Releases'
         required: true
-        default: false
-        type: boolean
-      create_release:
-        description: 'Create a GitHub release for each version'
-        required: true
-        default: false
-        type: boolean
+        default: 'dry-run'
+        type: choice
+        options:
+          - dry-run
+          - publish
+          - release
 
   push:
     branches:
@@ -68,14 +42,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.versions || '' }}
-  MILESTONES: ${{ github.event_name == 'workflow_dispatch' && inputs.milestones || '' }}
-  VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '4.159.0' }}
-  SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || '' }}
-  AUTO_SYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_sync || 'false' }}
-  MIN_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.min_version || '4.148.0' }}
-  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish || 'false' }}
-  CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release || 'false' }}
+  VERSIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.versions || '4.159.0' }}
+  PUBLISH: ${{ github.event_name == 'workflow_dispatch' && (inputs.mode == 'publish' || inputs.mode == 'release') || false }}
+  CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'release' || false }}
   # Published by chenguohui/dotnet-buildtools-prereqs-docker (ghcr-publish.yml).
   # Slim lns8 toolchain + autotools + fontconfig sysroot + llvm-strip.
   # The .NET SDK is intentionally not baked in; the build step installs the
@@ -105,6 +74,8 @@ jobs:
 
       - name: Resolve version matrices
         id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           python3 ci/scripts/abi1/resolve_versions.py
