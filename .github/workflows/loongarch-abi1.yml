@@ -17,6 +17,11 @@ on:
         required: false
         default: ''
         type: string
+      milestones:
+        description: 'Optional comma-separated milestones to include (e.g. m148,m150); empty = all resolved versions'
+        required: false
+        default: ''
+        type: string
       version:
         description: 'Single SkiaSharp version when versions is empty'
         required: false
@@ -64,6 +69,7 @@ concurrency:
 
 env:
   VERSIONS: ${{ github.event_name == 'workflow_dispatch' && inputs.versions || '' }}
+  MILESTONES: ${{ github.event_name == 'workflow_dispatch' && inputs.milestones || '' }}
   VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '4.159.0' }}
   SOURCE_COMMIT: ${{ github.event_name == 'workflow_dispatch' && inputs.source_commit || '' }}
   AUTO_SYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.auto_sync || 'false' }}
@@ -110,11 +116,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout
+        # RELEASE_TOKEN is a PAT with Contents + Workflows read/write (or a
+        # classic token with repo + workflow scopes). The default GITHUB_TOKEN
+        # cannot push tags whose commits contain .github/workflows/*.
         uses: actions/checkout@v4
         with:
+          token: ${{ secrets.RELEASE_TOKEN }}
           fetch-depth: 0
           fetch-tags: true
           persist-credentials: true
@@ -446,7 +456,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 10
+      max-parallel: 6
       matrix: ${{ fromJson(needs.resolve.outputs.version_matrix) }}
     steps:
       - name: Checkout CI scripts
@@ -534,6 +544,36 @@ jobs:
             "runtimes/linux-loongarch64/native/libHarfBuzzSharp.so" \
             "$(sha256sum artifacts/abi1-hb/libHarfBuzzSharp.so | awk '{print $1}')"
 
+      - name: Push to ABI1.0 feed
+        # Push from each version job instead of one aggregate job: the nupkgs
+        # are large and 130 sequential pushes in a single job can time out.
+        # Each package is retried; --skip-duplicate keeps reruns idempotent.
+        if: needs.resolve.outputs.publish == 'true'
+        env:
+          NUGET_API_KEY: ${{ secrets.LOONGSON_API_KEY_NUGET }}
+        run: |
+          set -euo pipefail
+          # No --skip-duplicate and no feed-index pre-check: re-making a
+          # version is expected to overwrite the feed package where the feed
+          # permits it. Transient failures are retried; a feed that rejects the
+          # overwrite fails the job.
+          for pkg in output/abi1/*.nupkg; do
+            ok=0
+            for attempt in 1 2 3 4 5 6; do
+              if dotnet nuget push "$pkg" \
+                   --source http://nuget.loongnix.cn/api/v2/package \
+                   --api-key "$NUGET_API_KEY" \
+                   --allow-insecure-connections; then
+                ok=1
+                break
+              fi
+              echo "::warning::push failed (attempt ${attempt}) for $(basename "$pkg"); retrying"
+              sleep $((attempt * 15))
+            done
+            [ "$ok" = "1" ] || { echo "::error::failed to push $(basename "$pkg")"; exit 1; }
+            echo "pushed $(basename "$pkg")"
+          done
+
       - name: Write package report
         env:
           VERSION: ${{ matrix.version }}
@@ -575,42 +615,12 @@ jobs:
             package-report.md
           retention-days: 7
 
-  publish:
-    name: Push packages to ABI1.0 feed
-    needs: [resolve, package]
-    if: needs.resolve.outputs.has_work == 'true' && needs.resolve.outputs.publish == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 240
-    steps:
-      - name: Download all packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: abi1-packages-*
-          path: packages
-          merge-multiple: true
-
-      - name: Push to ABI1.0 feed
-        env:
-          NUGET_API_KEY: ${{ secrets.LOONGSON_API_KEY_NUGET }}
-        run: |
-          set -euo pipefail
-          mapfile -t packages < <(find packages -type f -name '*.nupkg' | sort)
-          [ "${#packages[@]}" -gt 0 ] || { echo "::error::no nupkg files found"; exit 1; }
-          for pkg in "${packages[@]}"; do
-            echo "pushing $(basename "$pkg")"
-            dotnet nuget push "$pkg" \
-              --source http://nuget.loongnix.cn/api/v2/package \
-              --api-key "$NUGET_API_KEY" \
-              --skip-duplicate \
-              --allow-insecure-connections
-          done
-
   release:
     name: Release ${{ matrix.version }}
     needs: [resolve, package, prepare-tags]
     if: needs.resolve.outputs.has_work == 'true' && needs.resolve.outputs.create_release == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     permissions:
       contents: write
     strategy:
@@ -655,15 +665,27 @@ jobs:
           tag="v${VERSION}"
           mapfile -t assets < <(find release-assets/abi1-packages -type f -name '*.nupkg' | sort)
           [ "${#assets[@]}" -gt 0 ] || { echo "::error::no nupkg files found"; exit 1; }
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" \
-              --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
-              --notes-file release-notes.md
-            gh release upload "$tag" "${assets[@]}" --clobber
-          else
-            gh release create "$tag" \
-              --verify-tag \
-              --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
-              --notes-file release-notes.md \
-              "${assets[@]}"
-          fi
+          ok=0
+          for attempt in 1 2 3 4 5; do
+            if gh release view "$tag" >/dev/null 2>&1; then
+              if gh release edit "$tag" \
+                   --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
+                   --notes-file release-notes.md \
+                 && gh release upload "$tag" "${assets[@]}" --clobber; then
+                ok=1
+                break
+              fi
+            else
+              if gh release create "$tag" \
+                   --verify-tag \
+                   --title "SkiaSharp ${VERSION} — LoongArch ABI1.0 (lns8)" \
+                   --notes-file release-notes.md \
+                   "${assets[@]}"; then
+                ok=1
+                break
+              fi
+            fi
+            echo "::warning::release attempt ${attempt} failed; retrying"
+            sleep $((attempt * 15))
+          done
+          [ "$ok" = "1" ] || { echo "::error::release creation failed"; exit 1; }

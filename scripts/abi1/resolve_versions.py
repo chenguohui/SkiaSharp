@@ -7,6 +7,7 @@ Inputs (environment):
   SOURCE_COMMIT    optional source commit for a single version
   AUTO_SYNC        "true" to select stable versions missing from the ABI1.0 feed
   MIN_VERSION      minimum version for AUTO_SYNC (default 4.148.0)
+  MILESTONES       optional comma-separated milestone filter (e.g. m148,m150)
   PUBLISH          pass-through output
   CREATE_RELEASE   pass-through output
 
@@ -102,6 +103,21 @@ def parse_version_list(raw):
             seen.add(token)
             versions.append(token)
     return sorted(versions, key=version_key)
+
+
+def parse_milestone_list(raw):
+    if not raw:
+        return set()
+    milestones = set()
+    for token in re.split(r"[\s,]+", raw.strip()):
+        if not token:
+            continue
+        match = re.fullmatch(r"[mM]?(\d+)", token)
+        if match:
+            milestones.add(f"m{int(match.group(1))}")
+        else:
+            warning(f"ignoring invalid milestone '{token}'")
+    return milestones
 
 
 def git(args, cwd=None):
@@ -255,6 +271,7 @@ def main():
     source_commit_input = env("SOURCE_COMMIT")
     auto_sync = env("AUTO_SYNC").lower() == "true"
     min_version = env("MIN_VERSION", DEFAULT_MIN_VERSION)
+    selected_milestones = parse_milestone_list(env("MILESTONES"))
     publish = env("PUBLISH", "false")
     create_release = env("CREATE_RELEASE", "false")
 
@@ -331,6 +348,19 @@ def main():
                 "missing from feed: "
                 + (" ".join(item["version"] for item in resolved) if resolved else "(none)")
             )
+
+        if selected_milestones:
+            before = len(resolved)
+            resolved = [
+                item for item in resolved if item["milestone"] in selected_milestones
+            ]
+            log(
+                "milestone filter "
+                f"{','.join(sorted(selected_milestones))}: "
+                f"{len(resolved)} of {before} versions"
+            )
+            if not resolved:
+                warning("no versions match the MILESTONES filter")
 
         if not resolved:
             emit_output("build_matrix", json.dumps({"include": []}, separators=(",", ":")))

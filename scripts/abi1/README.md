@@ -104,6 +104,9 @@ The workflow accepts:
 
 - `versions` — a comma/space separated version list (preview/rc versions are
   ignored);
+- `milestones` — an optional comma-separated milestone filter (e.g.
+  `m148,m150`). Use it to process a large batch in smaller groups under the
+  Actions concurrency limit;
 - `version` — a single version when `versions` is empty;
 - `auto_sync=true` — select stable versions `>= min_version` whose
   `SkiaSharp.NativeAssets.Linux`, `NoDependencies`, or `HarfBuzzSharp`
@@ -121,16 +124,52 @@ gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-c
 # Full 4.x backfill (builds per milestone, packages and releases per version)
 gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
   -f auto_sync=true -f min_version=4.148.0 -f publish=true -f create_release=true
+
+# Large batches: dispatch one milestone group at a time and wait for it to
+# finish. GitHub keeps only one running and one pending run per concurrency
+# group, so dispatching several runs at once cancels the earlier pending ones.
+# The fork sees about 12 concurrent jobs; smaller runs finish sooner and
+# isolate package/release failures.
+#
+# Use explicit versions to re-make an existing version (the push overwrites
+# the feed package where the feed permits it); use auto_sync + milestones for
+# new versions that are missing from the feed.
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f versions="$G1" -f publish=true -f create_release=true
+gh run watch <run-id> --exit-status
+gh workflow run loongarch-abi1.yml --repo chenguohui/SkiaSharp --ref loongarch-ci \
+  -f versions="$G2" -f publish=true -f create_release=true
+# ... repeat for G3 and G4
 ```
+
+Same-day upstream releases (for example 4.158.2 and 4.159.1) can be
+dispatched together with `-f versions=4.158.2,4.159.1`: the build matrix
+dedupes by milestone, and packages/releases are still produced per version.
 
 ## Release
 
 Tag `v<version>` (e.g. `v3.119.4`) points at the official source commit. The
-`prepare-tags` job creates and pushes all tags once for the batch (idempotent:
-existing tags are verified, mismatches fail the job). The per-version release
-matrix then creates one GitHub Release per version in `chenguohui/SkiaSharp`,
-titled `SkiaSharp <version> — LoongArch ABI1.0 (lns8)`, containing the nupkgs
-plus the build/ELF/package report.
+`prepare-tags` job verifies the tags and pushes any missing ones (idempotent:
+existing tags are checked against the source commit; mismatches fail the job).
+The GitHub Actions token cannot push tags whose commits include
+`.github/workflows/*` (it has no `workflows` permission). The prepare-tags
+checkout uses the `RELEASE_TOKEN` secret: create a fine-grained PAT for this
+repository with Contents and Workflows read/write (or a classic PAT with `repo`
++ `workflow`) and store it as `RELEASE_TOKEN`. Without the secret, push the
+stable tags with a user SSH key before running a release batch; the job then
+only verifies them. The per-version release matrix creates one GitHub Release
+per version in `chenguohui/SkiaSharp`, titled
+`SkiaSharp <version> — LoongArch ABI1.0 (lns8)`, containing the nupkgs plus the
+build/ELF/package report.
+
+When `publish=true`, each per-version package job pushes its three nupkgs to
+the ABI1.0 feed directly, with up to six attempts per package. This avoids a
+single serial job pushing ~8 GB and timing out. The push deliberately does
+not use `--skip-duplicate`: re-making a version is expected to overwrite the
+existing feed package where the feed permits it. If the feed rejects the
+overwrite, the job fails and the run must be adjusted. The release job
+likewise retries `gh release create/edit/upload` up to five times; release
+assets are uploaded with `--clobber`. Tags are verified before the releases.
 
 ## Caveats
 
